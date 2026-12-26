@@ -1,0 +1,621 @@
+package com.ciallo.hyperbackground.dynamic.material
+
+import com.ciallo.hyperbackground.appearance.SoftGlassParams
+import com.ciallo.hyperbackground.util.getAdditionalInstanceField
+import com.ciallo.hyperbackground.util.setAdditionalInstanceField
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Outline
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.RectF
+import android.graphics.RenderNode
+import android.graphics.drawable.Drawable
+import android.os.SystemClock
+import android.provider.Settings
+import android.view.View
+import java.lang.ref.WeakReference
+import java.lang.reflect.Field
+import java.lang.reflect.Method
+import kotlin.math.ceil
+import kotlin.math.roundToInt
+
+/**
+ * Per-frame lifecycle shared by group drawables that must bypass MIUIX's saveLayerAlpha clip.
+ * The card router sends each visible group to the implementation selected by the
+ * card background mode, and BaseDecoration's clip hook dispatches through this interface.
+ */
+internal interface DynamicGroupMaterial {
+    fun bindHost(view: View?)
+    fun beginFrame()
+    fun endFrame()
+    fun drawGroup(canvas: Canvas, rect: RectF, path: Path)
+    fun dispose()
+}
+
+/**
+ * 柔光玻璃 card material. Reuses DynamicFrostDrawable's bridge-View RenderNode trick,
+ * but the bridge carries HyperOS 4's Bionics material (setMiViewMaterialType + setMiGlass)
+ * instead of the Gaussian blur setters. Each visible group owns one bridge; the bridge View
+ * never enters the view tree, and the recorded tint color stays controllable by the palette.
+ */
+internal class DynamicSoftGlassDrawable(
+    context: Context,
+    private val onFailure: (Throwable) -> Unit,
+) : Drawable(), View.OnAttachStateChangeListener, DynamicGroupMaterial {
+    private val context = context.applicationContext
+    private val tint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val nodes = ArrayList<GlassNode>()
+    private val cardShape = NativeCardShape()
+    private var host: WeakReference<View>? = null
+    private var settingsHome = false
+    private var cursor = 0
+    private var usedNodes = 0
+    private var tracing = false
+    private var config = SoftGlassParams()
+    private var physicalRadius = config.blurRadiusDp
+    private var failed = false
+
+    fun configure(color: Int, value: SoftGlassParams, density: Float) {
+        tint.color = materialTintColor(color, value)
+        config = value
+        physicalRadius = (value.blurRadiusDp * density).roundToInt().coerceIn(0, 500)
+    }
+
+    /** Bind the decoration, not its adapter: it already knows the current corner visibility. */
+    fun bindDecoration(owner: Any) { cardShape.bind(owner) }
+
+    override fun bindHost(view: View?) {
+        if (view == null || host?.get() === view) return
+        host?.get()?.removeOnAttachStateChangeListener(this)
+        releaseNodes()
+        host = WeakReference(view)
+        settingsHome = com.ciallo.hyperbackground.BackgroundApplier.isSettingsHomeHost(view.context)
+        view.addOnAttachStateChangeListener(this)
+        activateHostBlurSurface(view)
+    }
+
+    override fun beginFrame() {
+        cursor = 0
+        usedNodes = 0
+        tracing = settingsHome && android.os.Trace.isEnabled()
+    }
+
+    override fun endFrame() {
+        // Keep the bounded slot pool alive until detach. Do not retire a native node on each
+        // scroll transition, or clear nodes still referenced by the previous display list.
+    }
+
+    override fun drawGroup(canvas: Canvas, rect: RectF, path: Path) {
+        if (rect.isEmpty) return
+        val slot = cursor++
+        val api = glassApi
+        if (canvas.isHardwareAccelerated && api != null && !failed && slot < MAX_GROUP_NODES) {
+            try {
+                val knownShape = cardShape.read(rect, slot)
+                // Only the recording canvas knows its local clip. Never cull by screen
+                // position, since a parent can scroll without re-recording its child.
+                if (settingsHome && knownShape && canvas.quickReject(rect)) return
+                // Shape metadata follows MIUIX draw order, even across culled cards.
+                // Allocate one distinct RenderNode per actually recorded card.
+                val node = nodes.getOrNull(usedNodes++) ?: GlassNode(context, api).also(nodes::add)
+                node.draw(
+                    canvas, rect, path, config, physicalRadius, tint.color,
+                    if (knownShape) cardShape.radius else -1f,
+                    !knownShape || cardShape.topRounded,
+                    !knownShape || cardShape.bottomRounded,
+                    settingsHome, tracing,
+                )
+                return
+            } catch (error: Throwable) {
+                failed = true
+                releaseNodes()
+                onFailure(error)
+                host?.get()?.postInvalidateOnAnimation()
+            }
+        }
+        canvas.drawPath(path, tint)
+    }
+
+    override fun draw(canvas: Canvas) { canvas.drawRect(bounds, tint) }
+    override fun setAlpha(alpha: Int) { tint.alpha = alpha.coerceIn(0, 255) }
+    override fun setColorFilter(filter: ColorFilter?) { tint.colorFilter = filter }
+    @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    override fun onViewAttachedToWindow(view: View) { view.invalidate() }
+    override fun onViewDetachedFromWindow(view: View) { releaseNodes() }
+
+    override fun dispose() {
+        host?.get()?.removeOnAttachStateChangeListener(this)
+        host = null
+        cardShape.unbind()
+        releaseNodes()
+    }
+
+    private fun releaseNodes() {
+        nodes.forEach(GlassNode::clear)
+        nodes.clear()
+        cursor = 0
+        usedNodes = 0
+    }
+
+    /**
+     * CardItemDecoration passes CardArea.rect directly to the clip hook. Read the flags used
+     * to build that exact path, with cached fields and O(1) access in normal draw order.
+     * No RecyclerView traversal, adapter calls, stable-id lookup or per-frame item allocation.
+     * Unknown/obfuscated decorations keep their exact supplied path instead.
+     */
+    private class NativeCardShape {
+        private var owner: WeakReference<Any>? = null
+        private var ownerType: Class<*>? = null
+        private var areasField: Field? = null
+        private var radiusField: Field? = null
+        private var areaType: Class<*>? = null
+        private var rectField: Field? = null
+        private var topField: Field? = null
+        private var bottomField: Field? = null
+        var radius = 0f
+            private set
+        var topRounded = true
+            private set
+        var bottomRounded = true
+            private set
+
+        fun bind(value: Any) {
+            if (owner?.get() !== value) owner = WeakReference(value)
+            if (ownerType === value.javaClass) return
+            ownerType = value.javaClass
+            areasField = field(value.javaClass, "mCardAreas")
+            radiusField = field(value.javaClass, "mCardRadius")
+            areaType = null
+        }
+
+        fun unbind() { owner = null }
+
+        fun read(rect: RectF, index: Int): Boolean {
+            val value = owner?.get() ?: return false
+            val areasAccess = areasField ?: return false
+            val radiusAccess = radiusField ?: return false
+            return try {
+                val areas = areasAccess.get(value) as? List<*> ?: return false
+                val area = areas.getOrNull(index) ?: return false
+                if (areaType !== area.javaClass) {
+                    areaType = area.javaClass
+                    rectField = field(area.javaClass, "rect")
+                    topField = field(area.javaClass, "drawTopRoundCorner")
+                    bottomField = field(area.javaClass, "drawBottomRoundCorner")
+                }
+                // Identity check avoids ever applying another group's corner flags.
+                if (rectField?.get(area) !== rect) return false
+                val top = topField ?: return false
+                val bottom = bottomField ?: return false
+                radius = radiusAccess.getInt(value).toFloat().coerceAtLeast(0f)
+                topRounded = top.getBoolean(area)
+                bottomRounded = bottom.getBoolean(area)
+                true
+            } catch (_: ReflectiveOperationException) {
+                areasField = null
+                false
+            } catch (_: IllegalArgumentException) {
+                areasField = null
+                false
+            }
+        }
+
+        private fun field(type: Class<*>, name: String): Field? {
+            var current: Class<*>? = type
+            while (current != null) {
+                try {
+                    return current.getDeclaredField(name).apply { isAccessible = true }
+                } catch (_: NoSuchFieldException) {
+                    current = current.superclass
+                } catch (_: SecurityException) {
+                    return null
+                }
+            }
+            return null
+        }
+    }
+
+    private fun activateHostBlurSurface(view: View) {
+        if (view.getAdditionalInstanceField(HOST_SURFACE_ACTIVE) == true) return
+        runCatching {
+            val intType = Int::class.javaPrimitiveType!!
+            View::class.java.getMethod("setMiBackgroundBlurMode", intType).invoke(view, 1)
+            View::class.java.getMethod("setMiViewBlurMode", intType).invoke(view, 1)
+            View::class.java.getMethod("setMiBackgroundBlurEnhanceFlag", intType, intType)
+                .invoke(view, 8192, 12288)
+            view.setAdditionalInstanceField(HOST_SURFACE_ACTIVE, true)
+        }
+    }
+
+    private class GlassNode(context: Context, private val api: GlassApi) {
+        private val bridge = View(context.applicationContext)
+        private val node = api.renderNode.get(bridge) as RenderNode
+        private val localPath = Path()
+        private val outline = Outline()
+        private val geometry = GlassOutlineGeometry()
+        private var width = 0
+        private var height = 0
+        private var color = 0
+        private var radius = -1
+        private var material: SoftGlassParams? = null
+        private var active = false
+        private var lastKnownShape = false
+        private var lastRoundRect = false
+        private var nodeLeft = 0
+        private var nodeTop = 0
+
+        fun draw(
+            canvas: Canvas,
+            rect: RectF,
+            path: Path,
+            config: SoftGlassParams,
+            physicalRadius: Int,
+            tintColor: Int,
+            cornerRadius: Float,
+            topRounded: Boolean,
+            bottomRounded: Boolean,
+            settingsHome: Boolean,
+            tracing: Boolean,
+        ) {
+            val knownShape = cornerRadius >= 0f
+            val shapeChanged = geometry.update(
+                rect.width(), rect.height(), cornerRadius.coerceAtLeast(0f),
+                topRounded, bottomRounded,
+            )
+            val w = ceil(geometry.width).toInt().coerceAtLeast(1)
+            val h = ceil(geometry.height).toInt().coerceAtLeast(1)
+            try {
+                val simple = geometry.canUseRoundRect(settingsHome, knownShape, rect.width(), rect.height())
+                val direct = simple && geometry.canPositionAt(rect.left, rect.top)
+                val nativeOutline = simple || geometry.canUseExtendedOutline(
+                    settingsHome, knownShape, rect.width(), rect.height(),
+                )
+                val left = if (direct) rect.left.toInt() else 0
+                val top = if (direct) rect.top.toInt() else 0
+                val resize = width != w || height != h
+                if (resize) bridge.layout(0, 0, w, h)
+                // Anchor integral, complete cards directly in their parent's display list.
+                // A recycled node must return to local coordinates before a path draw.
+                if (resize || nodeLeft != left || nodeTop != top) {
+                    node.setPosition(left, top, left + w, top + h)
+                    nodeLeft = left
+                    nodeTop = top
+                }
+                if (!active || radius != physicalRadius || material != config) {
+                    active = true
+                    api.backgroundMode.invoke(bridge, 1)
+                    api.viewMode.invoke(bridge, 1)
+                    api.clearBlend.invoke(bridge)
+                    api.materialType.invoke(bridge, 1)
+                    api.glassRadius.invoke(bridge, physicalRadius, physicalRadius)
+                    api.setGlass.invoke(bridge, SoftGlassTemplate.copyFor(config))
+                    api.enhanceFlag.invoke(bridge, 8192, 12288)
+                    radius = physicalRadius
+                    material = config
+                }
+                if (width != w || height != h || color != tintColor || !node.hasDisplayList()) {
+                    if (tracing) android.os.Trace.beginSection("HBG.glass.record")
+                    try {
+                        val recording = node.beginRecording(w, h)
+                        try { recording.drawColor(tintColor) } finally { node.endRecording() }
+                    } finally {
+                        if (tracing) android.os.Trace.endSection()
+                    }
+                    width = w
+                    height = h
+                    color = tintColor
+                }
+                if (shapeChanged || !knownShape || knownShape != lastKnownShape || nativeOutline != lastRoundRect) {
+                    if (nativeOutline) {
+                        outline.setRoundRect(0, 0, w, h, geometry.radius)
+                    } else if (knownShape) {
+                        // Keep a complete rounded shader outline, extending ONLY a missing edge
+                        // beyond the native clip. A real visible edge always aligns with rect.
+                        // Restoring the top row restores the top edge even at the same height.
+                        localPath.rewind()
+                        localPath.addRoundRect(
+                            0f, 0f, geometry.width, geometry.height,
+                            geometry.radius, geometry.radius, Path.Direction.CW,
+                        )
+                    } else {
+                        localPath.set(path)
+                        localPath.offset(-rect.left, -rect.top)
+                    }
+                    if (!nativeOutline) outline.setPath(localPath)
+                    outline.alpha = 1f
+                    node.setOutline(outline)
+                    node.setClipToOutline(true)
+                    node.setClipToBounds(true)
+                }
+                lastKnownShape = knownShape
+                lastRoundRect = nativeOutline
+                if (tracing) android.os.Trace.beginSection(when {
+                    direct -> "HBG.glass.direct"
+                    nativeOutline && !simple -> "HBG.glass.extended"
+                    else -> "HBG.glass.path"
+                })
+                try {
+                    if (direct) {
+                        canvas.drawRenderNode(node)
+                    } else {
+                        val checkpoint = canvas.save()
+                        try {
+                            if (!simple) canvas.clipPath(path)
+                            canvas.translate(rect.left, rect.top - geometry.topInset)
+                            canvas.drawRenderNode(node)
+                        } finally {
+                            canvas.restoreToCount(checkpoint)
+                        }
+                    }
+                } finally {
+                    if (tracing) android.os.Trace.endSection()
+                }
+            } catch (error: Throwable) {
+                clear()
+                throw error
+            }
+        }
+
+        fun clear() {
+            if (active) {
+                runCatching { api.materialType.invoke(bridge, 0) }
+                // Vendor setMiGlass requires exactly 42 floats; never clear it with an empty array.
+                runCatching { api.glassRadius.invoke(bridge, 0, 0) }
+                runCatching { api.enhanceFlag.invoke(bridge, 0, 12288) }
+                runCatching { api.clearBlend.invoke(bridge) }
+                runCatching { api.viewMode.invoke(bridge, 0) }
+                runCatching { api.backgroundMode.invoke(bridge, 0) }
+            }
+            active = false
+            radius = -1
+            material = null
+            lastKnownShape = false
+            lastRoundRect = false
+            geometry.reset()
+            node.discardDisplayList()
+        }
+    }
+
+    private class GlassApi(
+        val renderNode: Field,
+        val backgroundMode: Method,
+        val viewMode: Method,
+        val clearBlend: Method,
+        val glassRadius: Method,
+        val materialType: Method,
+        val setGlass: Method,
+        val enhanceFlag: Method,
+    )
+
+    companion object {
+        /**
+         * Full gate the system itself uses before rendering Bionics glass
+         * (HyperMaterialUtils.isGlassReady): the hardware property, the background-blur
+         * toggle, and the user's material_style choice. Method presence alone is not
+         * enough — with the system switch off the setters succeed but render nothing.
+         */
+        fun isBionicsActive(context: Context): Boolean {
+            if (glassApi == null) return false
+            val now = SystemClock.elapsedRealtime()
+            if (activeCheckedAt != 0L && now - activeCheckedAt < ACTIVE_CHECK_TTL_MS) {
+                return bionicsActive
+            }
+            val resolver = context.contentResolver
+            bionicsActive = runCatching {
+                bionicMaterialSupported() &&
+                    Settings.Secure.getInt(resolver, "background_blur_enable", 0) == 1 &&
+                    Settings.Secure.getInt(resolver, "material_style", -1) == 1
+            }.getOrDefault(false)
+            activeCheckedAt = now
+            return bionicsActive
+        }
+
+        /**
+         * Apply the same Bionics material parameters directly to a real, attached widget.
+         * The caller paints [materialTintColor] into the widget's native rounded background,
+         * matching the display-list tint used by [GlassNode] instead of using shader tint
+         * channels 11-14, which compose color and alpha differently.
+         */
+        fun applyToView(view: View, config: SoftGlassParams, density: Float): Boolean =
+            applyMaterial(view, config, density)
+
+        /**
+         * Same material, but the palette color travels in the shader tint channels (11-14) and the
+         * widget's own fill is muted instead of repainted.
+         *
+         * Use this for hosts whose background belongs to the system's own material implementation:
+         * MIUIX's `SearchViewMaterialImpl` keys its `BackgroundAlphaTarget` on exactly these child
+         * backgrounds, animating them to alpha 0 while its glass is on and back to 1 when it is off.
+         * Painting a palette color into such a drawable is therefore either swallowed by the zero
+         * alpha or left behind as a flat film that replaces the native look - the search
+         * box lost its soft glass that way (initial state flat, opened input state still fine).
+         * Channel semantics: docs/soft-glass-api.md §5 (11-14 = tint/inner layer).
+         *
+         * This deliberately does NOT go through [applyMaterial]. That shared path carries beta9's
+         * extra constraints - `isAttachedToWindow`/`isHardwareAccelerated` as a hard gate, and
+         * [requireAccepted] throwing on any setter that answers `false` before [clearFromView]
+         * tears the whole material down again. MIUI's `setMi*` family is not consistent about that
+         * return value, and search fragments can inflate their stub before the window is
+         * attached, so both constraints turn a healthy apply into a silent no-op or an immediate
+         * rollback. beta8 had neither and rendered correctly; the call order below is that version.
+         */
+        fun applyToView(
+            view: View, color: Int, config: SoftGlassParams, density: Float,
+            clearBackground: Boolean = true,
+        ): Boolean {
+            val api = glassApi ?: return false
+            if (!isBionicsActive(view.context)) return false
+            if (!view.isAttachedToWindow || !view.isHardwareAccelerated) {
+                // beta9 added this gate; beta8 had none. Keep the safety check but never let it
+                // swallow the apply - queue it for the moment the host actually becomes drawable.
+                applyWhenReady(view, color, config, density, clearBackground, READY_RETRIES)
+                return false
+            }
+            return runCatching {
+                val radius = (config.blurRadiusDp * density).roundToInt().coerceIn(0, 500)
+                api.backgroundMode.invoke(view, 1)
+                api.viewMode.invoke(view, 1)
+                api.clearBlend.invoke(view)
+                api.materialType.invoke(view, 1)
+                api.glassRadius.invoke(view, radius, radius)
+                api.setGlass.invoke(view, tintedParams(config, color))
+                api.enhanceFlag.invoke(view, 8192, 12288)
+
+                // Keep the drawable as the View outline source, but let the shader own the fill.
+                if (clearBackground) clearBackgroundFill(view)
+                view.invalidate()
+                true
+            }.getOrDefault(false)
+        }
+
+        /**
+         * Deferred variant of [applyToView] for hosts that are still being inflated. Waits for the
+         * window attach and hardware acceleration separately, then hands over to [applyToView],
+         * which will take the real path because both preconditions now hold - no recursion.
+         */
+        private fun applyWhenReady(
+            view: View,
+            color: Int,
+            config: SoftGlassParams,
+            density: Float,
+            clearBackground: Boolean,
+            attemptsLeft: Int,
+        ) {
+            if (attemptsLeft <= 0) return
+            runCatching {
+                if (!view.isAttachedToWindow) {
+                    view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                        override fun onViewAttachedToWindow(v: View) {
+                            v.removeOnAttachStateChangeListener(this)
+                            v.post { applyWhenReady(v, color, config, density, clearBackground, attemptsLeft - 1) }
+                        }
+
+                        override fun onViewDetachedFromWindow(v: View) = Unit
+                    })
+                } else if (!view.isHardwareAccelerated) {
+                    view.post { applyWhenReady(view, color, config, density, clearBackground, attemptsLeft - 1) }
+                } else {
+                    applyToView(view, color, config, density, clearBackground)
+                }
+            }
+        }
+
+        private fun applyMaterial(
+            view: View,
+            config: SoftGlassParams,
+            density: Float,
+        ): Boolean {
+            val api = glassApi ?: return false
+            if (!view.isAttachedToWindow || !view.isHardwareAccelerated || !isBionicsActive(view.context)) return false
+            return runCatching {
+                val radius = (config.blurRadiusDp * density).roundToInt().coerceIn(0, 500)
+                requireAccepted(api.backgroundMode, view, 1)
+                requireAccepted(api.viewMode, view, 1)
+                requireAccepted(api.clearBlend, view)
+                requireAccepted(api.materialType, view, 1)
+                requireAccepted(api.glassRadius, view, radius, radius)
+                requireAccepted(api.setGlass, view, SoftGlassTemplate.copyFor(config))
+                requireAccepted(api.enhanceFlag, view, 8192, 12288)
+                view.invalidate()
+                true
+            }.onFailure {
+                // A setter can fail after earlier calls succeeded. Always undo the partial state
+                // before the caller swaps in its transparent fallback.
+                clearFromView(view)
+            }.getOrDefault(false)
+        }
+
+        /**
+         * Keep the drawable as the View outline source, but let the shader own the fill. Only the
+         * shader-tinted overload uses this: carriers of the card path deliberately paint their own
+         * fill (display list or native rounded background) and must keep it.
+         */
+        private fun clearBackgroundFill(view: View) {
+            val background = view.background?.mutate() ?: return
+            background.setTint(Color.TRANSPARENT)
+            if (background !== view.background) view.background = background
+        }
+
+        /** Clear only the native material state; the caller owns/restores the background. */
+        fun clearFromView(view: View) {
+            val api = glassApi ?: return
+            runCatching { api.materialType.invoke(view, 0) }
+            runCatching { api.glassRadius.invoke(view, 0, 0) }
+            runCatching { api.enhanceFlag.invoke(view, 0, 12288) }
+            runCatching { api.clearBlend.invoke(view) }
+            runCatching { api.viewMode.invoke(view, 0) }
+            runCatching { api.backgroundMode.invoke(view, 0) }
+            view.invalidate()
+        }
+
+        private fun requireAccepted(method: Method, target: View, vararg args: Any) {
+            check(method.invoke(target, *args) != false) { "${method.name} rejected the material" }
+        }
+
+        private val systemPropertyGet: Method? by lazy {
+            runCatching {
+                Class.forName("android.os.SystemProperties")
+                    .getMethod("get", String::class.java, String::class.java)
+            }.getOrNull()
+        }
+
+        private fun bionicMaterialSupported(): Boolean = runCatching {
+            systemPropertyGet?.invoke(null, "persist.sys.bionic_material_supported", "false") == "true"
+        }.getOrDefault(false)
+
+        private const val ACTIVE_CHECK_TTL_MS = 3000L
+
+        /**
+         * Frames/attaches [applyWhenReady] may spend waiting for a host to become drawable before
+         * giving up. 8 covers "inflated but not attached yet" plus a few dropped frames.
+         */
+        private const val READY_RETRIES = 8
+        private const val MAX_GROUP_NODES = 32
+        private const val HOST_SURFACE_ACTIVE = "hyperbackground_glass_host_surface_active"
+        @Volatile private var bionicsActive = false
+        @Volatile private var activeCheckedAt = 0L
+
+        private val glassApi: GlassApi? by lazy {
+            val intType = Int::class.javaPrimitiveType!!
+            runCatching {
+                GlassApi(
+                    View::class.java.getDeclaredField("mRenderNode").apply { isAccessible = true },
+                    View::class.java.getMethod("setMiBackgroundBlurMode", intType),
+                    View::class.java.getMethod("setMiViewBlurMode", intType),
+                    View::class.java.getMethod("clearMiBackgroundBlendColor"),
+                    View::class.java.getMethod("setMiGlassBlurRadius", intType, intType),
+                    View::class.java.getMethod("setMiViewMaterialType", intType),
+                    View::class.java.getMethod("setMiGlass", FloatArray::class.java),
+                    View::class.java.getMethod("setMiBackgroundBlurEnhanceFlag", intType, intType),
+                )
+            }.getOrNull()
+        }
+
+        /**
+         * Channels 11-14 carry the palette tint (RGB + alpha, 0..1) for hosts that must keep their
+         * native background - the shader owns the fill there instead of a drawable. 15/16 stay
+         * cleared so Xiaomi's fixed white inner layer cannot wash the tint out.
+         */
+        private fun tintedParams(config: SoftGlassParams, color: Int): FloatArray =
+            SoftGlassTemplate.copyFor(config).apply {
+                val tint = materialTintColor(color, config)
+                this[11] = (tint ushr 16 and 0xFF) / 255f
+                this[12] = (tint ushr 8 and 0xFF) / 255f
+                this[13] = (tint and 0xFF) / 255f
+                this[14] = (tint ushr 24 and 0xFF) / 255f
+            }
+
+        fun materialTintColor(color: Int, config: SoftGlassParams): Int {
+            val sourceAlpha = color ushr 24 and 0xFF
+            val alpha = (sourceAlpha / 255f * (1f + config.transparency.toFloat() / 100f))
+                .coerceIn(0f, 1f)
+            return (color and 0x00FFFFFF) or ((alpha * 255f).roundToInt() shl 24)
+        }
+    }
+}

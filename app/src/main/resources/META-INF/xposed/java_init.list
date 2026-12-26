@@ -1,0 +1,4 @@
+com.ciallo.hyperbackground.HookEntry
+com.ciallo.hyperbackground.appearance.SettingsDeviceModule
+com.ciallo.hyperbackground.signal.SignalModule
+com.ciallo.hyperbackground.refresh.RefreshRateModule
